@@ -22,6 +22,19 @@
 #   is replaced, and the enumeration is retried up to three times. A partial or
 #   flaky enumeration fails loudly and leaves the published list as is.
 #
+# Failure policy:
+#   * The API not answering at all (DNS, connect, timeout, TLS, 429, 5xx) is an
+#     upstream outage, not a data problem. Nothing is published, the watermark is
+#     unchanged, so the next scheduled run simply retries from the same point.
+#   * A single outage is tolerated: the run stays green with a warning annotation
+#     and only increments `upstream_failures` in the state file. From the
+#     ALERT_AFTER_FAILURES-th consecutive outage the published list is genuinely
+#     going stale, so the run fails and GitHub's own failure notification is what
+#     reaches the maintainer. Any success resets the counter.
+#   * Everything this script can be blamed for stays red immediately: an
+#     inconsistent page, a short enumeration, an unexpected HTTP answer or body, a
+#     broken raw/ubo mismatch and a rejected push.
+#
 # Usage: sync.sh <incremental|full>
 #   incremental  add records inserted after the stored last_id
 #   full         rebuild raw.txt as an exact mirror of the API
@@ -39,6 +52,10 @@ MAX_INCREMENTAL_PAGES=20                # catch-up cap for a long outage
 MAX_PUSH_ATTEMPTS=5
 MAX_ENUM_ATTEMPTS=3
 PAGE_ATTEMPTS=3
+FETCH_ATTEMPTS="${FETCH_ATTEMPTS:-3}"   # tries per API request before giving up
+CONNECT_TIMEOUT=10                      # seconds allowed for the TCP/TLS handshake
+FETCH_MAX_TIME="${FETCH_MAX_TIME:-60}"  # seconds allowed for one whole request
+ALERT_AFTER_FAILURES="${ALERT_AFTER_FAILURES:-2}"  # consecutive outages that turn the run red
 REMOVAL_TOLERANCE=25
 MIN_PLAUSIBLE_URLS=1000
 
@@ -51,6 +68,52 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
 log() { printf '[%s] %s\n' "$MODE" "$*"; }
+
+# Persist the outage counter in the state file and publish it. This is the only
+# thing written by a run that could not reach the API, so it is small and best
+# effort: a failed push only makes the alert one run late, it never touches the
+# published lists.
+publish_state() { # $1 = new counter value
+  local n="$1" next="$WORK/state.next"
+  [ -f "$STATE" ] || return 0
+  jq --argjson n "$n" '.upstream_failures = $n' "$STATE" > "$next" 2>/dev/null || return 0
+  mv "$next" "$STATE"
+  git add "$STATE" 2>/dev/null || return 0
+  if git diff --cached --quiet; then return 0; fi
+  if git commit -q -m "chore(state): consecutive upstream outages ${n}" \
+     && git push -q origin HEAD:main 2>/dev/null; then
+    log "state: consecutive outages recorded as ${n}"
+  else
+    log "WARN: could not publish the outage counter; the alert may be one run late"
+  fi
+}
+
+# The API answered nothing at all. Nothing was published and the watermark is
+# unchanged, so one outage is tolerated as a warning; reaching the configured
+# number of consecutive outages fails the run, which is what triggers GitHub's
+# failure notification.
+upstream_down() {
+  local prev=0 failures
+  if [ -f "$STATE" ]; then
+    prev="$(jq -r '.upstream_failures // 0' "$STATE" 2>/dev/null || echo 0)"
+    case "$prev" in '' | *[!0-9]*) prev=0 ;; esac
+  fi
+  failures=$((prev + 1))
+
+  log "WARN: the API never answered; nothing published, the published list is unchanged"
+  if [ -n "${GITHUB_ACTIONS:-}" ]; then
+    printf '::warning title=USOM API unreachable::No answer. Nothing was published; the published list is unchanged (outage %s of %s).\n' \
+      "$failures" "$ALERT_AFTER_FAILURES"
+  fi
+  publish_state "$failures"
+
+  if [ "$failures" -lt "$ALERT_AFTER_FAILURES" ]; then
+    log "WARN: outage ${failures}/${ALERT_AFTER_FAILURES}; tolerated, the next run retries"
+    exit 0
+  fi
+  log "ERROR: ${failures} consecutive outages; the published list is going stale"
+  exit 1
+}
 
 # Flag a manual full reconciliation (mirror rebuild).
 flag_reconcile() {
@@ -66,6 +129,39 @@ API_TOTAL=0
 WIN_COUNT=0
 REQ_SIZE="$PER_PAGE"
 
+# Fetch one API URL into $WORK/body.json, counting it against the request budget.
+# A transport failure or a 429/5xx answer is retried with backoff; when the API
+# still does not answer the outage is handed to upstream_down(), which decides
+# between a tolerated warning and a failing run. Any other answer is a real
+# fault and stays a hard failure.
+fetch() {
+  local url="$1" code rc attempt=1
+  while :; do
+    REQUEST_COUNT=$((REQUEST_COUNT + 1))
+    if [ "$REQUEST_COUNT" -gt "$MAX_REQUESTS" ]; then
+      log "ERROR: request budget (${MAX_REQUESTS}) exhausted"
+      exit 1
+    fi
+    rc=0
+    code="$(curl -sS --connect-timeout "$CONNECT_TIMEOUT" --max-time "$FETCH_MAX_TIME" \
+                 -A "usom-sync/1.0" -o "$WORK/body.json" -w '%{http_code}' "$url")" || rc=$?
+    if [ "$rc" -eq 0 ] && [ "$code" = "200" ]; then return 0; fi
+    if [ "$rc" -eq 0 ]; then
+      case "$code" in
+        429|5??) ;;
+        *) log "ERROR: the API answered HTTP ${code}"; exit 1 ;;
+      esac
+    fi
+    if [ "$attempt" -ge "$FETCH_ATTEMPTS" ]; then
+      log "WARN: no answer after ${attempt} attempts (curl exit ${rc}, http ${code:-none})"
+      upstream_down
+    fi
+    log "WARN: fetch failed (curl exit ${rc}, http ${code:-none}); retry ${attempt}/${FETCH_ATTEMPTS} in $((attempt * 15))s"
+    sleep $((attempt * 15))
+    attempt=$((attempt + 1))
+  done
+}
+
 # Fetch one page ordered by descending id. Verified before being accepted.
 # $2 is the page size for this request; it defaults to the API maximum.
 probe() {
@@ -73,15 +169,8 @@ probe() {
   REQ_SIZE="${2:-$PER_PAGE}"
   attempt=1
   while :; do
-    REQUEST_COUNT=$((REQUEST_COUNT + 1))
-    if [ "$REQUEST_COUNT" -gt "$MAX_REQUESTS" ]; then
-      log "ERROR: request budget (${MAX_REQUESTS}) exhausted"
-      return 1
-    fi
-
-    json="$(curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 \
-                 --retry-max-time 300 --max-time 120 -A "usom-sync/1.0" \
-                 "${API_URL}?per-page=${REQ_SIZE}&page=${page}&sort=-id")"
+    fetch "${API_URL}?per-page=${REQ_SIZE}&page=${page}&sort=-id"
+    json="$(< "$WORK/body.json")"
     jq -e '.models' <<<"$json" >/dev/null
     API_TOTAL="$(jq -r '.totalCount' <<<"$json")"
     WIN_COUNT="$(jq -r '.count' <<<"$json")"
@@ -110,9 +199,8 @@ probe() {
 # for the API maximum.
 global_total() {
   local json
-  json="$(curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 \
-               --retry-max-time 300 --max-time 120 -A "usom-sync/1.0" \
-               "${API_URL}?per-page=1&page=1&sort=-id")"
+  fetch "${API_URL}?per-page=1&page=1&sort=-id"
+  json="$(< "$WORK/body.json")"
   jq -e '.models' <<<"$json" >/dev/null
   GLOBAL_TOTAL="$(jq -r '.totalCount' <<<"$json")"
   NEWEST_ID="$(jq -r '.models[0].id // 0' <<<"$json")"
@@ -232,6 +320,11 @@ elif [ "$MODE" = "incremental" ]; then
       flag_reconcile "published=${RAW_LINES} exceeds api_total=${GLOBAL_TOTAL}"
     fi
     log "published=${RAW_LINES} api_total=${GLOBAL_TOTAL}; nothing to publish"
+    # Reaching the API at all clears the outage streak, even when it had nothing
+    # new to offer.
+    if [ "$(jq -r '.upstream_failures // 0' "$STATE" 2>/dev/null || echo 0)" != "0" ]; then
+      publish_state 0
+    fi
     exit 0
   else
     log "walking descending pages until id <= ${STOP_ID}"
@@ -296,7 +389,7 @@ else
         --argjson url_count "$RAW_LINES" --argjson api_total "$GLOBAL_TOTAL" \
         --arg updated_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
         '{mode:$mode,last_date:$last_date,last_id:$last_id,url_count:$url_count,
-          api_total:$api_total,updated_at:$updated_at}' > "$STATE"
+          api_total:$api_total,updated_at:$updated_at,upstream_failures:0}' > "$STATE"
 fi
 
 git add "$RAW" "$UBO" "$STATE"
