@@ -4,5 +4,6 @@
   "last_id": 1200376,
   "url_count": 506489,
   "api_total": 506446,
-  "updated_at": "2026-11-29T20:41:29Z"
+  "updated_at": "2026-11-29T20:41:29Z",
+  "upstream_failures": 1
 }
