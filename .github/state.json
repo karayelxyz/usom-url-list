@@ -1,9 +1,9 @@
 {
   "mode": "incremental",
-  "last_date": "2026-11-29 19:26:21.930588",
-  "last_id": 1200376,
-  "url_count": 506489,
-  "api_total": 506446,
-  "updated_at": "2026-11-29T20:41:29Z",
-  "upstream_failures": 2
+  "last_date": "2026-12-03 07:47:26.794965",
+  "last_id": 1203118,
+  "url_count": 507827,
+  "api_total": 507784,
+  "updated_at": "2026-12-03T07:48:55Z",
+  "upstream_failures": 0
 }
